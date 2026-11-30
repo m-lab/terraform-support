@@ -2,8 +2,8 @@
 # The autojoin module is instantiated in mlab-sandbox, mlab-staging and
 # mlab-autojoin, which are also the package's channel tiers: byos-debian's CI
 # publishes dev snapshots (pushes to main) to the sandbox repository and
-# releases (v* tags) to staging and production. Every repository is private;
-# grant roles/artifactregistry.reader to allUsers to open one up.
+# releases (v* tags) to staging and production. A repository is private
+# unless mlab_node_repo_public is set, which grants reader to allUsers.
 resource "google_artifact_registry_repository" "mlab_node" {
   location      = "us-central1"
   repository_id = "mlab-node"
@@ -29,4 +29,13 @@ resource "google_artifact_registry_repository_iam_member" "mlab_node_autonode_re
   repository = google_artifact_registry_repository.mlab_node.name
   role       = "roles/artifactregistry.reader"
   member     = "serviceAccount:${google_service_account.autonode.email}"
+}
+
+resource "google_artifact_registry_repository_iam_member" "mlab_node_public" {
+  count = var.mlab_node_repo_public ? 1 : 0
+
+  location   = google_artifact_registry_repository.mlab_node.location
+  repository = google_artifact_registry_repository.mlab_node.name
+  role       = "roles/artifactregistry.reader"
+  member     = "allUsers"
 }
