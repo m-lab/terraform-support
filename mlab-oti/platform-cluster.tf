@@ -8,7 +8,7 @@ module "platform-cluster" {
   instances = {
     attributes = {
       daemonset        = "ndt"
-      disk_image       = "platform-cluster-instance-v2-6-0"
+      disk_image       = "platform-cluster-instance-v2-6-2"
       disk_size_gb     = 50
       disk_type        = "pd-ssd"
       machine_type     = "e2-highcpu-4"
