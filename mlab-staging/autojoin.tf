@@ -13,6 +13,8 @@ module "autojoin" {
   deploy_autonode_deb = true
   autonode_deb_zone   = "us-central1-a"
 
+  mlab_node_repo_public = true
+
   # Workload identity federation: the token-exchange instance whose storage
   # tokens the pool trusts.
   wif_issuer = "https://auth.mlab-staging.measurementlab.net"
