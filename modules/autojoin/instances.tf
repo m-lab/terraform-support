@@ -93,6 +93,6 @@ resource "google_compute_disk" "autonode_deb_boot_disk" {
   image = "ubuntu-minimal-2404-lts-amd64"
   name  = "autonode-deb-boot-disk"
   size  = "100"
-  type  = "pd-ssd"
+  type  = var.autonode_deb_disk_type
   zone  = var.autonode_deb_zone
 }
