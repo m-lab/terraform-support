@@ -1,9 +1,9 @@
 # APT repository for the mlab-node Debian package (github.com/m-lab/byos-debian).
 # The autojoin module is instantiated in mlab-sandbox, mlab-staging and
-# mlab-autojoin, which are also the package's channel tiers: byos-debian's CI
-# publishes dev snapshots (pushes to main) to the sandbox repository and
-# releases (v* tags) to staging and production. A repository is private
-# unless mlab_node_repo_public is set, which grants reader to allUsers.
+# mlab-autojoin, one repository per tier. See the "APT repositories" section
+# of the byos-debian README for which builds are published to each. A
+# repository is private unless mlab_node_repo_public is set, which grants
+# reader to allUsers.
 resource "google_artifact_registry_repository" "mlab_node" {
   location      = "us-central1"
   repository_id = "mlab-node"
