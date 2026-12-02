@@ -36,25 +36,15 @@ resource "google_compute_instance" "monitoring" {
   tags = ["monitoring"]
 }
 
-locals {
-  # To rebuild the VM on a different image, change this value. The image is
-  # part of the boot disk's name, so a new value replaces both the disk and
-  # the instance. The exporters must then be redeployed by a build of
-  # prometheus-support (deploy_bbe_config.sh).
-  boot_image = "ubuntu-minimal-2404-lts-amd64"
-}
-
+# The image is a family, which resolves to a newer image over time. The
+# provider treats that as no change, so the disk, and the exporters deployed on
+# it, are only recreated when the image is changed to a different family. The
+# exporters must then be redeployed by a build of prometheus-support
+# (deploy_bbe_config.sh).
 resource "google_compute_disk" "monitoring_boot_disk" {
-  image = local.boot_image
-  name  = "ipv6-monitoring-${local.boot_image}"
+  image = "ubuntu-minimal-2404-lts-amd64"
+  name  = "ipv6-monitoring-boot-disk"
   size  = 20
   type  = "pd-standard"
   zone  = var.zone
-
-  # The image above is a family, which resolves to a newer image over time.
-  # Ignore that drift, so the disk, and the exporters deployed on it, are only
-  # ever recreated by a deliberate change to local.boot_image.
-  lifecycle {
-    ignore_changes = [image]
-  }
 }
