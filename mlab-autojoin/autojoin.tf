@@ -10,8 +10,11 @@ module "autojoin" {
 
   # Canary VM for the released mlab-node Debian package (byos-debian): tracks
   # this project's APT repository, where only tagged releases are published.
-  deploy_autonode_deb = true
-  autonode_deb_zone   = "us-central1-a"
+  # pd-standard, like the autonode VM: this project's SSD quota in us-central1
+  # (500 GB) is fully used by the GKE node pools and the monitoring volume.
+  deploy_autonode_deb    = true
+  autonode_deb_disk_type = "pd-standard"
+  autonode_deb_zone      = "us-central1-a"
 
   mlab_node_repo_public = true
 
