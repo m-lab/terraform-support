@@ -3,13 +3,14 @@
 # 302 to the same path under the Artifact Registry repository project, keeping
 # the query string. The prefix names the backend, and with it the signing key a
 # client must trust, so another backend can later be served next to it under
-# its own prefix. Anything else goes to the landing page. HTTPS only: there is
-# no port 80 listener.
+# its own prefix. Anything else goes to a path Artifact Registry has no
+# repository for, so a client with a wrong source line (e.g. missing the
+# prefix) gets a 404. HTTPS only: there is no port 80 listener.
 locals {
-  landing_host = "github.com"
-  landing_path = "/m-lab/byos-debian"
-  repo_host    = "${var.repo_location}-apt.pkg.dev"
-  repo_prefix  = "/projects/${var.repo_project}/"
+  repo_host   = "${var.repo_location}-apt.pkg.dev"
+  repo_prefix = "/projects/${var.repo_project}/"
+  # Not under /projects/, so Artifact Registry always answers 404.
+  not_found_path = "/misconfigured"
 }
 
 resource "google_compute_global_address" "packages" {
@@ -56,12 +57,12 @@ resource "google_compute_managed_ssl_certificate" "packages" {
 }
 
 # The route rule replaces the matched prefix "/ar/" with repo_prefix and keeps
-# the rest of the path. The two defaults send every other request to the
-# landing page.
+# the rest of the path. The two defaults send every other request to
+# not_found_path.
 resource "google_compute_url_map" "packages" {
   default_url_redirect {
-    host_redirect          = local.landing_host
-    path_redirect          = local.landing_path
+    host_redirect          = local.repo_host
+    path_redirect          = local.not_found_path
     redirect_response_code = "FOUND"
     strip_query            = true
   }
@@ -75,8 +76,8 @@ resource "google_compute_url_map" "packages" {
 
   path_matcher {
     default_url_redirect {
-      host_redirect          = local.landing_host
-      path_redirect          = local.landing_path
+      host_redirect          = local.repo_host
+      path_redirect          = local.not_found_path
       redirect_response_code = "FOUND"
       strip_query            = true
     }
