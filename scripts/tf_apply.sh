@@ -37,6 +37,16 @@
 # probe_capacity). If the zone cannot fit it, that VM is left running on its old
 # image and skipped; the roll carries on with the rest and the script exits
 # non-zero at the end, listing what was skipped. Re-running picks those up.
+#
+# Reservations: every standalone VM runs 24x7, so a zonal reservation that the
+# VM consumes costs nothing extra, and it keeps the VM's capacity ours while the
+# VM is deleted and recreated. ensure_reservations keeps one reservation per
+# zone and machine type, sized to the number of VMs. It lives here rather than
+# in Terraform because creating a reservation needs spare capacity at that
+# moment: in a zone that is out of capacity the create fails, and as a Terraform
+# resource that failure would abort every apply. Here it is best effort. Where
+# a reservation is in place the preflight only probes for the boot disk, which
+# reservations do not cover; elsewhere it probes for the whole VM.
 
 set -euxo pipefail
 
@@ -47,6 +57,15 @@ PROJECT=${1:? Please provide a project name}
 CAPACITY_RETRY_MAX=5
 
 CAPACITY_ERROR_RE='ZONE_RESOURCE_POOL_EXHAUSTED|does not have enough resources'
+
+# Zonal reservations are named <prefix>-<machine type>-<zone>. Anything with
+# this prefix that the config no longer calls for is deleted.
+RESERVATION_PREFIX="platform-cluster"
+
+# "<zone>/<machine_type>" keys that have a reservation in place at the desired
+# size, and reservations that could not be created, resized or deleted.
+declare -A RESERVED=()
+RESERVATION_PROBLEMS=()
 
 # VMs left on their old image because their zone had no capacity for a
 # replacement. Reported, and turned into a non-zero exit, at the end of main.
@@ -81,36 +100,117 @@ function apply_with_capacity_retry() {
   done
 }
 
-# probe_capacity checks that a zone can currently fit a VM by creating, then
-# deleting, a throwaway VM with the given machine type and boot disk type and
-# size. It returns 0 when the VM could be created and 1 when the create failed
-# for lack of zone capacity. Any other failure aborts the script, for the same
-# fail-fast reason as above.
+# ensure_reservations makes the project's zonal reservations match the config:
+# one per zone and machine type, sized to the number of standalone VMs there
+# (the module's vm_reservation_counts output). Running VMs consume a matching
+# reservation as soon as it exists, so nothing is billed twice.
 #
-# The probe boots a stock Debian image with no external IP and no service
-# account, so it never joins the cluster. The image does not affect capacity.
+# All of it is best effort. A reservation that cannot be created or resized,
+# typically because the zone has no spare capacity right now, is recorded in
+# RESERVATION_PROBLEMS and reported at the end, and never fails the run.
+function ensure_reservations() {
+  local desired existing key want zone machine_type name have out
+  local -A wanted=()
+
+  desired=$(
+    echo 'jsonencode(module.platform-cluster.vm_reservation_counts)' \
+      | terraform console \
+      | jq -r 'fromjson | to_entries[] | "\(.key) \(.value)"'
+  )
+  existing=$(
+    gcloud compute reservations list --project "${PROJECT}" \
+      --filter="name~^${RESERVATION_PREFIX}-" \
+      --format='value(name,zone.basename(),specificReservation.count)'
+  )
+
+  while read -r key want; do
+    [[ -n ${key} ]] || continue
+    zone=${key%%/*}
+    machine_type=${key##*/}
+    name="${RESERVATION_PREFIX}-${machine_type}-${zone}"
+    wanted["${name}/${zone}"]=1
+    have=$(awk -v n="${name}" -v z="${zone}" '$1 == n && $2 == z { print $3 }' <<<"${existing}")
+
+    if [[ -z ${have} ]]; then
+      if ! out=$(gcloud compute reservations create "${name}" \
+          --project "${PROJECT}" --zone "${zone}" \
+          --machine-type "${machine_type}" --vm-count "${want}" 2>&1); then
+        echo "${out}"
+        echo "### Could not create reservation ${name} in ${zone}; continuing without it."
+        RESERVATION_PROBLEMS+=("${name}")
+        continue
+      fi
+    elif (( have != want )); then
+      if ! out=$(gcloud compute reservations update "${name}" \
+          --project "${PROJECT}" --zone "${zone}" --vm-count "${want}" 2>&1); then
+        echo "${out}"
+        echo "### Could not resize reservation ${name} in ${zone} from ${have} to ${want}."
+        RESERVATION_PROBLEMS+=("${name}")
+        # A reservation that is too small does not cover every VM in the zone.
+        (( have > want )) && RESERVED["${key}"]=1
+        continue
+      fi
+    fi
+    RESERVED["${key}"]=1
+  done <<<"${desired}"
+
+  # Delete reservations for zones or machine types we no longer use, so we do
+  # not pay for capacity nothing runs on. VMs still consuming one keep running.
+  while read -r name zone _; do
+    [[ -n ${name} ]] || continue
+    [[ -n ${wanted["${name}/${zone}"]:-} ]] && continue
+    if ! out=$(gcloud compute reservations delete "${name}" \
+        --project "${PROJECT}" --zone "${zone}" --quiet 2>&1); then
+      echo "${out}"
+      echo "### Could not delete stale reservation ${name} in ${zone}."
+      RESERVATION_PROBLEMS+=("${name}")
+    fi
+  done <<<"${existing}"
+}
+
+# probe_capacity checks that a zone can currently fit a replacement VM by
+# creating, then deleting, a throwaway resource of the same shape. It returns 0
+# when the create worked and 1 when it failed for lack of zone capacity. Any
+# other failure aborts the script, for the same fail-fast reason as above.
+#
+# What it creates depends on the last argument. Without a reservation it is a
+# whole VM with the given machine type and boot disk; it boots a stock Debian
+# image with no external IP and no service account, so it never joins the
+# cluster, and the image does not affect capacity. With a reservation in place
+# ("reserved") the VM's capacity is already held, and a probe VM would need
+# capacity beyond the reservation, so it creates only a disk of the same type
+# and size.
 function probe_capacity() {
   local name=$1 zone=$2 machine_type=$3 disk_type=$4 disk_size=$5 subnet=$6
+  local reserved=${7:-}
+  local kind="instances"
   local out
+  local -a create_args=(
+    --machine-type "${machine_type}"
+    --boot-disk-type "${disk_type}"
+    --boot-disk-size "${disk_size}GB"
+    --image-family debian-12
+    --image-project debian-cloud
+    --subnet "${subnet}"
+    --no-address
+    --no-service-account
+    --no-scopes
+  )
+  if [[ ${reserved} == "reserved" ]]; then
+    kind="disks"
+    create_args=(--type "${disk_type}" --size "${disk_size}GB")
+  fi
 
   # Clear out a probe leaked by an earlier, interrupted run.
-  gcloud compute instances delete "${name}" --project "${PROJECT}" \
+  gcloud compute "${kind}" delete "${name}" --project "${PROJECT}" \
     --zone "${zone}" --quiet >/dev/null 2>&1 || true
 
-  if out=$(gcloud compute instances create "${name}" \
+  if out=$(gcloud compute "${kind}" create "${name}" \
       --project "${PROJECT}" \
       --zone "${zone}" \
-      --machine-type "${machine_type}" \
-      --boot-disk-type "${disk_type}" \
-      --boot-disk-size "${disk_size}GB" \
-      --image-family debian-12 \
-      --image-project debian-cloud \
-      --subnet "${subnet}" \
-      --no-address \
-      --no-service-account \
-      --no-scopes 2>&1); then
+      "${create_args[@]}" 2>&1); then
     # Checked explicitly: `set -e` is off inside a function called from `if`.
-    if ! gcloud compute instances delete "${name}" --project "${PROJECT}" \
+    if ! gcloud compute "${kind}" delete "${name}" --project "${PROJECT}" \
         --zone "${zone}" --quiet; then
       echo "### Could not delete capacity probe ${name} in ${zone}; aborting."
       exit 1
@@ -131,7 +231,7 @@ function update_instances() {
   local target=$1
   local desired_expr disk_res inst_res addr_res health_path
   local desired_image state_json idx ip status
-  local machine_expr machine_type zone disk_type disk_size subnet
+  local machine_expr machine_type zone disk_type disk_size subnet reserved
 
   if [[ ${target} == "api" ]]; then
     desired_expr='module.platform-cluster.api_disk_image'
@@ -215,8 +315,12 @@ function update_instances() {
       | .[0].values.network_interface[0].subnetwork
     ' <<<"${state_json}")
 
+    reserved=""
+    if [[ -n ${RESERVED["${zone}/${machine_type}"]:-} ]]; then
+      reserved="reserved"
+    fi
     if ! probe_capacity "capacity-probe-${idx}" "${zone}" "${machine_type}" \
-        "${disk_type}" "${disk_size}" "${subnet}"; then
+        "${disk_type}" "${disk_size}" "${subnet}" "${reserved}"; then
       echo "### No capacity in ${zone} for ${target} VM ${idx}; leaving it as is and skipping."
       SKIPPED+=("${idx}")
       continue
@@ -256,6 +360,8 @@ function main() {
   # instances go first, since everything else depends on the control plane.
   case "${PROJECT}" in
     mlab-sandbox | mlab-staging | mlab-oti)
+      # Before the roll, so capacity is held before any VM is deleted.
+      ensure_reservations
       for target in api platform; do
         update_instances "${target}"
       done
@@ -275,6 +381,9 @@ function main() {
   # fail the whole run; every other error still aborts.
   apply_with_capacity_retry
 
+  if (( ${#RESERVATION_PROBLEMS[@]} > 0 )); then
+    echo "### Reservations not in the desired state (not fatal): ${RESERVATION_PROBLEMS[*]}"
+  fi
   if (( ${#SKIPPED[@]} > 0 )); then
     echo "### Roll incomplete: no zone capacity to replace: ${SKIPPED[*]}"
     exit 1
