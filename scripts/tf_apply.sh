@@ -30,6 +30,13 @@
 # failure is retried for that one VM (see apply_with_capacity_retry). ANY other
 # failure aborts the whole run, on purpose: we cannot know why an unexpected
 # failure happened, and must not risk churning the rest of the fleet.
+#
+# Capacity preflight: retrying does not help when a zone stays out of capacity,
+# and by then the old VM is already deleted. So before replacing a VM we create
+# and delete a throwaway VM of the same shape in the same zone (see
+# probe_capacity). If the zone cannot fit it, that VM is left running on its old
+# image and skipped; the roll carries on with the rest and the script exits
+# non-zero at the end, listing what was skipped. Re-running picks those up.
 
 set -euxo pipefail
 
@@ -38,6 +45,12 @@ PROJECT=${1:? Please provide a project name}
 # Number of times to retry a single VM whose create fails purely because its
 # zone is temporarily out of capacity.
 CAPACITY_RETRY_MAX=5
+
+CAPACITY_ERROR_RE='ZONE_RESOURCE_POOL_EXHAUSTED|does not have enough resources'
+
+# VMs left on their old image because their zone had no capacity for a
+# replacement. Reported, and turned into a non-zero exit, at the end of main.
+SKIPPED=()
 
 # apply_with_capacity_retry runs `terraform apply <args>` and, ONLY when it
 # fails with a zone-capacity-exhaustion error, retries the same apply a few
@@ -55,7 +68,7 @@ function apply_with_capacity_retry() {
       return 0
     fi
     echo "${out}"
-    if grep -qE 'ZONE_RESOURCE_POOL_EXHAUSTED|does not have enough resources' <<<"${out}" \
+    if grep -qE "${CAPACITY_ERROR_RE}" <<<"${out}" \
         && (( attempt < CAPACITY_RETRY_MAX )); then
       delay=$(( attempt * 60 ))
       echo "### Zone capacity exhausted; retry ${attempt}/${CAPACITY_RETRY_MAX} in ${delay}s ..."
@@ -68,12 +81,57 @@ function apply_with_capacity_retry() {
   done
 }
 
+# probe_capacity checks that a zone can currently fit a VM by creating, then
+# deleting, a throwaway VM with the given machine type and boot disk type and
+# size. It returns 0 when the VM could be created and 1 when the create failed
+# for lack of zone capacity. Any other failure aborts the script, for the same
+# fail-fast reason as above.
+#
+# The probe boots a stock Debian image with no external IP and no service
+# account, so it never joins the cluster. The image does not affect capacity.
+function probe_capacity() {
+  local name=$1 zone=$2 machine_type=$3 disk_type=$4 disk_size=$5 subnet=$6
+  local out
+
+  # Clear out a probe leaked by an earlier, interrupted run.
+  gcloud compute instances delete "${name}" --project "${PROJECT}" \
+    --zone "${zone}" --quiet >/dev/null 2>&1 || true
+
+  if out=$(gcloud compute instances create "${name}" \
+      --project "${PROJECT}" \
+      --zone "${zone}" \
+      --machine-type "${machine_type}" \
+      --boot-disk-type "${disk_type}" \
+      --boot-disk-size "${disk_size}GB" \
+      --image-family debian-12 \
+      --image-project debian-cloud \
+      --subnet "${subnet}" \
+      --no-address \
+      --no-service-account \
+      --no-scopes 2>&1); then
+    # Checked explicitly: `set -e` is off inside a function called from `if`.
+    if ! gcloud compute instances delete "${name}" --project "${PROJECT}" \
+        --zone "${zone}" --quiet; then
+      echo "### Could not delete capacity probe ${name} in ${zone}; aborting."
+      exit 1
+    fi
+    return 0
+  fi
+  echo "${out}"
+  if grep -qE "${CAPACITY_ERROR_RE}" <<<"${out}"; then
+    return 1
+  fi
+  echo "### Capacity probe ${name} failed for a reason other than capacity; aborting."
+  exit 1
+}
+
 # update_instances rolls every stale VM of a given target ("api" or "platform")
 # to the desired image, one at a time, waiting for health between each.
 function update_instances() {
   local target=$1
   local desired_expr disk_res inst_res addr_res health_path
   local desired_image state_json idx ip status
+  local machine_expr machine_type zone disk_type disk_size subnet
 
   if [[ ${target} == "api" ]]; then
     desired_expr='module.platform-cluster.api_disk_image'
@@ -129,6 +187,41 @@ function update_instances() {
       | .[0].values.address // ""
     ' <<<"${state_json}")
 
+    # Make sure the zone can fit the replacement before deleting anything. The
+    # zone, disk and subnetwork come from state; the machine type comes from
+    # config, since a roll is also how a machine type change gets applied.
+    if [[ ${target} == "api" ]]; then
+      machine_expr='module.platform-cluster.api_machine_type'
+    else
+      machine_expr="module.platform-cluster.platform_machine_types[\"${idx}\"]"
+    fi
+    machine_type=$(echo "${machine_expr}" | terraform console | tr -d '"')
+    read -r zone disk_type disk_size < <(
+      jq -r --arg res "${disk_res}" --arg i "${idx}" '
+        [ .. | objects
+          | select(.type? == "google_compute_disk")
+          | select(.address? // "" | startswith($res))
+          | select(.index? == $i) ]
+        | .[0].values
+        | [(.zone | split("/") | last), (.type | split("/") | last), .size]
+        | @tsv
+      ' <<<"${state_json}"
+    )
+    subnet=$(jq -r --arg res "${inst_res}" --arg i "${idx}" '
+      [ .. | objects
+        | select(.type? == "google_compute_instance")
+        | select(.address? // "" | startswith($res))
+        | select(.index? == $i) ]
+      | .[0].values.network_interface[0].subnetwork
+    ' <<<"${state_json}")
+
+    if ! probe_capacity "capacity-probe-${idx}" "${zone}" "${machine_type}" \
+        "${disk_type}" "${disk_size}" "${subnet}"; then
+      echo "### No capacity in ${zone} for ${target} VM ${idx}; leaving it as is and skipping."
+      SKIPPED+=("${idx}")
+      continue
+    fi
+
     echo "### Rolling ${target} VM ${idx} (${ip}) to ${desired_image}"
     # Replace both the boot disk and the instance. Replacing the disk alone
     # would cascade to the instance anyway (boot_disk.source is force-new), but
@@ -181,6 +274,11 @@ function main() {
   # capacity retry so a transient zone shortage during those creates does not
   # fail the whole run; every other error still aborts.
   apply_with_capacity_retry
+
+  if (( ${#SKIPPED[@]} > 0 )); then
+    echo "### Roll incomplete: no zone capacity to replace: ${SKIPPED[*]}"
+    exit 1
+  fi
 }
 
 main
