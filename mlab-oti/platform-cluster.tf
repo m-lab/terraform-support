@@ -79,7 +79,7 @@ module "platform-cluster" {
         probability = 0.5
       },
       mlab2-dfw13 = {
-        zone        = "us-south1-b"
+        zone        = "us-south1-a"
         probability = 0.5
       },
       mlab1-doh03 = {
