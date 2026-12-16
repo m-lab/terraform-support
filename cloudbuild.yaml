@@ -1,9 +1,10 @@
-# Timeout after 10h. Today, there are around 50 virtual machines in the
-# production cluster. On average it takes a single VM around 6.5m to be
-# deleted, recreated, and for ndt-server or the API to be available. If we
-# update the machines serially, this means a total build time of around 5.5
-# hours. Set the timeout to around double that just for room to grow.
-timeout: 36000s
+# Timeout after 12h. Today, there are around 60 virtual machines in the
+# production cluster. It could take a single VM up to 10m to be deleted,
+# recreated, allowing for capacity failure retries, and for ndt-server or the
+# API to be available. If we update the machines serially, this means a total
+# build time of up to 10 hours. Setting the timeout to 12h gives us a couple
+# hour buffer from the worst case scenario, which should be enough.
+timeout: 43200s
 
 # We have $_IMAGE_PROJECT in a Cloud Build user-defined substitution variable
 # because this build gets run in more projects that just the standard
